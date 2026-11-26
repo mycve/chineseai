@@ -538,6 +538,7 @@ fn generate_selfplay_chunk(model: &AzNnue, config: &AzLoopConfig) -> AzSelfplayD
                     &rule_history,
                     legal,
                     limits,
+                    config.kldgain_min_simulations,
                     &mut search_workspace,
                 )
             };
@@ -1438,6 +1439,7 @@ mod tests {
             fpu_value_at_root: 0.20,
             fpu_absolute_at_root: false,
             minimum_kldgain_per_node: 0.0,
+            kldgain_min_simulations: 0,
             draw_score: 0.0,
             policy_softmax_temp: 1.0,
             opening_positions: Default::default(),
@@ -1548,8 +1550,6 @@ mod tests {
         assert_eq!(position.legal_moves(), [Move::from_uci("c0a2").unwrap()]);
         let mut config = selfplay_test_config(1);
         config.max_plies = 1;
-        config.simulations = 10_000;
-        config.minimum_kldgain_per_node = 0.00005;
         config.opening_positions = vec![AzStartSnapshot {
             rule_history: position.initial_rule_history(),
             position,
@@ -1557,11 +1557,22 @@ mod tests {
             generation: 0,
         }]
         .into();
-        let data = generate_selfplay_chunk(&AzNnue::random(4, 7), &config);
-        assert_eq!(data.samples.len(), 1);
-        assert_eq!(data.samples[0].search_simulations, 400);
-        assert_eq!(data.search_simulations.searches, 1);
-        assert_eq!(data.search_simulations.simulations_sum, 400);
+        let model = AzNnue::random(4, 7);
+        for (budget, threshold, floor, expected) in [
+            (10_000, 0.00005, 0, 400),
+            (10_000, 0.00005, 2_000, 2_000),
+            (850, 0.00005, 2_000, 850),
+            (2_400, 0.0, 2_000, 2_400),
+        ] {
+            config.simulations = budget;
+            config.minimum_kldgain_per_node = threshold;
+            config.kldgain_min_simulations = floor;
+            let data = generate_selfplay_chunk(&model, &config);
+            assert_eq!(data.samples.len(), 1);
+            assert_eq!(data.samples[0].search_simulations, expected as u32);
+            assert_eq!(data.search_simulations.searches, 1);
+            assert_eq!(data.search_simulations.simulations_sum, expected);
+        }
     }
 
     #[test]

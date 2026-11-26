@@ -49,6 +49,8 @@ pub struct AzLoopFileConfig {
     pub fpu_value_at_root: f32,
     pub fpu_absolute_at_root: bool,
     pub minimum_kldgain_per_node: f32,
+    /// 自对弈达到此模拟次数后才允许按 KL 增益提前停止。
+    pub kldgain_min_simulations: usize,
     pub draw_score: f32,
     pub policy_softmax_temp: f32,
     pub selfplay_opening_book: String,
@@ -132,6 +134,7 @@ impl Default for AzLoopFileConfig {
             fpu_value_at_root: 1.0,
             fpu_absolute_at_root: true,
             minimum_kldgain_per_node: 0.00005,
+            kldgain_min_simulations: 2_000,
             draw_score: 0.0,
             policy_softmax_temp: 1.45,
             selfplay_opening_book: "book.pgn.gz".into(),
@@ -223,6 +226,7 @@ impl AzLoopFileConfig {
         );
 
         line!("minimum_kldgain_per_node", f(self.minimum_kldgain_per_node));
+        line!("kldgain_min_simulations", self.kldgain_min_simulations);
         line!("fpu_absolute_at_root", self.fpu_absolute_at_root);
         line!("temperature_visit_offset", f(self.temperature_visit_offset));
         line!("temperature_cutoff_plies", self.temperature_cutoff_plies);
@@ -359,6 +363,7 @@ impl AzLoopFileConfig {
         self.moves_left_quadratic_factor = moves_left.quadratic_factor;
 
         self.simulations = self.simulations.max(1);
+        self.kldgain_min_simulations = self.kldgain_min_simulations.min(self.simulations);
         self.selfplay_samples_per_update = self.selfplay_samples_per_update.max(1);
         self.lr = self.lr.max(0.0);
         self.batch_size = self.batch_size.max(1);
@@ -423,10 +428,34 @@ mod tests {
         assert_eq!(config.selfplay_opening_book, "book.pgn.gz");
         assert_eq!(config.arena_opening_book, "book.pgn.gz");
         assert_eq!(config.simulations, 10_000);
+        assert_eq!(config.kldgain_min_simulations, 2_000);
         assert_eq!(config.cpuct, expected.cpuct);
         assert_eq!(config.root_dirichlet_alpha, 0.12);
         assert_eq!(config.temperature_cutoff_plies, 78);
         assert!(config.fpu_absolute_at_root);
+    }
+
+    #[test]
+    fn selfplay_kld_minimum_roundtrips_and_respects_the_budget() {
+        let text = AzLoopFileConfig::default().to_file_text();
+        let legacy = text.replace("kldgain_min_simulations = 2000\n", "");
+        assert_eq!(
+            AzLoopFileConfig::parse(&legacy).kldgain_min_simulations,
+            2_000
+        );
+        let disabled = text.replace(
+            "kldgain_min_simulations = 2000",
+            "kldgain_min_simulations = 0",
+        );
+        assert_eq!(
+            AzLoopFileConfig::parse(&disabled).kldgain_min_simulations,
+            0
+        );
+        let capped = text.replace("\nsimulations = 10000\n", "\nsimulations = 800\n");
+        assert_eq!(
+            AzLoopFileConfig::parse(&capped).kldgain_min_simulations,
+            800
+        );
     }
 
     /// 连杀预算要能往返、能 clamp；默认值就是推荐的 9；**老配置文件缺这一项时必须按 0
@@ -578,6 +607,7 @@ mod tests {
         assert!(text.contains("policy_softmax_temp = 1.45\n"));
         assert!(!text.contains("value_target_search_q_mix"));
         assert!(text.contains("simulations = 10000\n"));
+        assert!(text.contains("kldgain_min_simulations = 2000\n"));
         assert!(!text.contains("low_simulations"));
         assert!(!text.contains("low_simulation_probability"));
         assert!(!text.contains("low_simulation_policy_weight"));

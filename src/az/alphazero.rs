@@ -389,6 +389,7 @@ pub(super) fn alphazero_search_with_rules_reusing(
     rule_history: &[RuleHistoryEntry],
     root_moves: Vec<Move>,
     limits: AzSearchLimits,
+    kldgain_min_simulations: usize,
     workspace: &mut AzSearchWorkspace<'_>,
 ) -> AzSearchResult {
     crate::scope_profile!("az.alphazero_search");
@@ -410,7 +411,10 @@ pub(super) fn alphazero_search_with_rules_reusing(
     } else {
         crate::scope_profile!("az.search.simulations");
         let mut used = 0;
-        let mut kld_stopper = KldGainStopper::default();
+        let mut kld_stopper = KldGainStopper {
+            min_simulations: kldgain_min_simulations,
+            ..KldGainStopper::default()
+        };
         for _ in 0..limits.simulations {
             tree.simulate(root, 0);
             used += 1;
@@ -433,6 +437,7 @@ pub(super) fn alphazero_search_with_rules_reusing(
 struct KldGainStopper {
     previous: Vec<u32>,
     total: u32,
+    min_simulations: usize,
 }
 
 impl KldGainStopper {
@@ -454,7 +459,9 @@ impl KldGainStopper {
                     gain += old_p * (old_p / new_p).ln();
                 }
             }
-            if gain / ((total - self.total) as f64) < threshold as f64 {
+            if total as usize >= self.min_simulations
+                && gain / ((total - self.total) as f64) < threshold as f64
+            {
                 return true;
             }
         }
@@ -2269,6 +2276,7 @@ mod tests {
             &history,
             vec![mv],
             limits,
+            0,
             &mut workspace,
         );
         let (traced, _) = alphazero_search_trace_with_rules(
@@ -2557,8 +2565,14 @@ mod tests {
             limits,
         );
         let mut workspace = AzSearchWorkspace::new(&model);
-        let actual =
-            alphazero_search_with_rules_reusing(&position, &history, legal, limits, &mut workspace);
+        let actual = alphazero_search_with_rules_reusing(
+            &position,
+            &history,
+            legal,
+            limits,
+            0,
+            &mut workspace,
+        );
 
         assert_eq!(actual.best_move, expected.best_move);
         assert_eq!(actual.simulations, expected.simulations);
@@ -3756,6 +3770,7 @@ mod tests {
             &history,
             vec![mate],
             limits,
+            2_000,
             &mut workspace,
         );
         let (traced, trace) = alphazero_search_trace_with_rules(

@@ -232,10 +232,12 @@ pub(crate) fn run(cmd: AzLoopArgs) -> bool {
     });
     let mut tb = SummaryWriter::new(&tb_dir);
     println!(
-        "train: config={} update={} sims={} batch={} optimizer={} lr={} max_plies={} book={} tensorboard={}",
+        "train: config={} update={} sims={} kl_min_sims={} kl_gain={} batch={} optimizer={} lr={} max_plies={} book={} tensorboard={}",
         config_path,
         start_update,
         config.simulations,
+        config.kldgain_min_simulations,
+        config.minimum_kldgain_per_node,
         config.batch_size,
         config.train_optimizer.as_str(),
         config.lr,

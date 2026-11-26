@@ -123,7 +123,7 @@ mod tests {
             workspace.model,
             limits,
         );
-        let cached = alphazero_search_with_rules_reusing(p, h, moves, limits, workspace);
+        let cached = alphazero_search_with_rules_reusing(p, h, moves, limits, 0, workspace);
         assert_eq!(cached.best_move, cold.best_move);
         assert_eq!(cached.simulations, cold.simulations);
         assert_eq!(cached.candidates.len(), cold.candidates.len());

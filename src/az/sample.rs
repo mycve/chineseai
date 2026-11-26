@@ -32,6 +32,8 @@ pub struct AzLoopConfig {
     pub fpu_value_at_root: f32,
     pub fpu_absolute_at_root: bool,
     pub minimum_kldgain_per_node: f32,
+    /// 自对弈允许因根访问分布趋稳而提前停止的最低模拟次数。
+    pub kldgain_min_simulations: usize,
     pub draw_score: f32,
     pub policy_softmax_temp: f32,
     pub opening_positions: Arc<[AzStartSnapshot]>,

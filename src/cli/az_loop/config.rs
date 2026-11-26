@@ -134,6 +134,7 @@ pub(crate) fn build_az_loop_config(
         fpu_value_at_root: config.fpu_value_at_root,
         fpu_absolute_at_root: config.fpu_absolute_at_root,
         minimum_kldgain_per_node: config.minimum_kldgain_per_node,
+        kldgain_min_simulations: config.kldgain_min_simulations,
         draw_score: config.draw_score,
         policy_softmax_temp: config.policy_softmax_temp,
         opening_positions: Arc::clone(opening_positions),
