@@ -3,6 +3,12 @@ use super::*;
 use std::collections::BinaryHeap;
 
 const MAX_UCI_TREE_NODES: usize = 100_000;
+const DEFENSE_INTERVAL: usize = 256;
+const DEFENSE_MAX_PLIES: usize = 7;
+const DEFENSE_NODES_PER_MOVE: usize = 768;
+const DEFENSE_EARLY_MOVES: usize = 4;
+const DEFENSE_MAX_MOVES: usize = 8;
+const DEFENSE_FINAL_WINDOW: Duration = Duration::from_millis(2);
 
 pub(crate) struct AzUciPv {
     pub moves: Vec<Move>,
@@ -14,6 +20,74 @@ pub(crate) struct AzUciPv {
 pub(crate) struct AzUciSearchResult {
     pub search: AzSearchResult,
     pub variations: Vec<AzUciPv>,
+    pub defensive_mates: Vec<(Move, mate::MateSolution)>,
+}
+
+struct DefensiveMateSearch {
+    limits: mate::MateSearchLimits,
+    checked: Vec<Move>,
+    proofs: Vec<(Move, mate::MateSolution)>,
+}
+
+impl DefensiveMateSearch {
+    fn new(model: &AzNnue) -> Self {
+        Self {
+            limits: mate::MateSearchLimits {
+                max_plies: model.mate_search_plies.min(DEFENSE_MAX_PLIES),
+                max_nodes: model.mate_search_nodes.min(DEFENSE_NODES_PER_MOVE),
+            },
+            checked: Vec::new(),
+            proofs: Vec::new(),
+        }
+    }
+
+    fn check_preferred_move(
+        &mut self,
+        tree: &mut AzTree<'_>,
+        control: &AzSearchControl,
+        move_limit: usize,
+    ) {
+        if self.limits.max_plies == 0 || tree.node_children(tree.root).len() < 2 {
+            return;
+        }
+        while self.checked.len() < move_limit
+            && tree.nodes[tree.root].solved.is_none()
+            && !control.should_stop()
+        {
+            let Some(index) = tree.selected_root_child() else {
+                return;
+            };
+            let child = &tree.node_children(tree.root)[index];
+            let Some(child_node) = child.child_node() else {
+                return;
+            };
+            let mv = child.mv;
+            if tree.child_solved(child).is_some() || self.checked.contains(&mv) {
+                return;
+            }
+            self.checked.push(mv);
+            let node = &tree.nodes[child_node];
+            tree.rule_history_scratch.push(
+                node.rule_entry
+                    .expect("root child has a rule history entry"),
+            );
+            let outcome = mate::search_root_mate_profiled_controlled(
+                &node.position,
+                &tree.rule_history_scratch,
+                self.limits,
+                Some(control),
+            );
+            tree.rule_history_scratch.pop();
+            let Some(proof) = outcome.solution else {
+                return;
+            };
+            // 子节点轮到对手行棋，+1 表示对手具有强制胜法。
+            tree.nodes[child_node].proven_moves_left = Some(proof.plies);
+            tree.set_proven(child_node, 1);
+            tree.update_solved(tree.root);
+            self.proofs.push((mv, proof));
+        }
+    }
 }
 
 impl AzTree<'_> {
@@ -122,7 +196,11 @@ impl AzTree<'_> {
                 }
             })
             .collect();
-        AzUciSearchResult { search, variations }
+        AzUciSearchResult {
+            search,
+            variations,
+            defensive_mates: Vec::new(),
+        }
     }
 }
 
@@ -134,6 +212,7 @@ pub(crate) fn search_uci(
     model: &AzNnue,
     limits: AzSearchLimits,
     control: &AzSearchControl,
+    defensive_mate_search: bool,
     multipv: usize,
     mut progress: impl FnMut(&AzUciSearchResult),
 ) -> AzUciSearchResult {
@@ -142,7 +221,9 @@ pub(crate) fn search_uci(
     tree.search_control = Some(control.clone());
     tree.expand(0);
     tree.prove_root_mate(position, model);
-    let mut used = 0;
+    let mut defense = defensive_mate_search.then(|| DefensiveMateSearch::new(model));
+    let mut final_defense_checked = false;
+    let mut used = 0usize;
     let mut last_progress = Instant::now();
     if tree.nodes[0].children_len > 0 {
         for _ in 0..limits.simulations {
@@ -154,6 +235,24 @@ pub(crate) fn search_uci(
             }
             tree.simulate(0, 0);
             used += 1;
+            // 在主搜索期间检查，使限时对弈的证明也受同一个截止时间约束。
+            if let Some(defense) = &mut defense
+                && used.is_multiple_of(SEARCH_PROGRESS_POLL_SIMULATIONS)
+            {
+                let near_deadline = !final_defense_checked
+                    && control.deadline.is_some_and(|deadline| {
+                        deadline.saturating_duration_since(Instant::now()) <= DEFENSE_FINAL_WINDOW
+                    });
+                if near_deadline || used.is_multiple_of(DEFENSE_INTERVAL) {
+                    let move_limit = if near_deadline {
+                        final_defense_checked = true;
+                        DEFENSE_MAX_MOVES
+                    } else {
+                        DEFENSE_EARLY_MOVES
+                    };
+                    defense.check_preferred_move(&mut tree, control, move_limit);
+                }
+            }
             if tree.nodes[0].solved.is_some() {
                 break;
             }
@@ -165,7 +264,15 @@ pub(crate) fn search_uci(
             }
         }
     }
-    tree.uci_snapshot(used, multipv)
+    let defensive_mates = if let Some(mut defense) = defense {
+        defense.check_preferred_move(&mut tree, control, DEFENSE_MAX_MOVES);
+        defense.proofs
+    } else {
+        Vec::new()
+    };
+    let mut result = tree.uci_snapshot(used, multipv);
+    result.defensive_mates = defensive_mates;
+    result
 }
 
 #[cfg(test)]
@@ -186,6 +293,7 @@ mod tests {
             model,
             limits,
             &control,
+            true,
             4,
             |_| {},
         )
@@ -210,6 +318,53 @@ mod tests {
                 history.push(entry);
             }
         }
+    }
+
+    #[test]
+    fn defensive_mate_proof_rejects_a_visited_move_from_a_pikafish_loss() {
+        let position =
+            Position::from_fen("2b2kb2/4a4/9/8p/p8/2r3p2/8P/N5c2/3r5/2B1KA3 w - - 0 1").unwrap();
+        let bad = position.parse_uci_move("a2c1").unwrap();
+        let alternative = position.parse_uci_move("a2c3").unwrap();
+        let mut model = AzNnue::random(16, 42);
+        model.mate_search_plies = 7;
+        let options = AzSearchLimits::default();
+        let history = position.initial_rule_history();
+        let mut tree = AzTree::new(
+            position.clone(),
+            history.clone(),
+            Some(vec![bad, alternative]),
+            &model,
+            options,
+        );
+        tree.expand(0);
+        let bad_index = tree
+            .node_children(0)
+            .iter()
+            .position(|c| c.mv == bad)
+            .unwrap();
+        tree.simulate_child(0, bad_index, 1);
+        assert_eq!(tree.search_result(1).best_move, Some(bad));
+
+        let stop = Arc::new(AtomicBool::new(true));
+        let control = AzSearchControl::new(stop.clone(), None);
+        let mut defense = DefensiveMateSearch::new(&model);
+        defense.check_preferred_move(&mut tree, &control, DEFENSE_MAX_MOVES);
+        assert!(defense.checked.is_empty());
+
+        stop.store(false, Ordering::Relaxed);
+        defense.check_preferred_move(&mut tree, &control, DEFENSE_MAX_MOVES);
+        let [(rejected, proof)] = defense.proofs.as_slice() else {
+            panic!("expected one proven refutation");
+        };
+        assert_eq!(*rejected, bad);
+        assert_eq!(proof.mv.to_string(), "c4e4");
+        assert_eq!(proof.plies, 3);
+        let result = tree.search_result(1);
+        assert_eq!(result.best_move, Some(alternative));
+        let rejected = result.candidates.iter().find(|c| c.mv == bad).unwrap();
+        assert_eq!(rejected.solved, Some(-1));
+        assert_eq!(tree.rule_history_scratch.len(), history.len());
     }
 
     /// UCI 搜索走的是自己的建树循环（`tree.expand(0)`），所以连杀证明也必须在这里生效，

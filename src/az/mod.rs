@@ -12,6 +12,7 @@ mod arch;
 #[cfg_attr(all(test, target_os = "macos"), allow(dead_code))]
 mod candle_model;
 mod chessdb;
+pub(crate) use chessdb::local_dtm_win;
 mod context;
 // slow-tests 的 CUDA 对照测试共用同一个设备，避免每个测试重复 JIT 编译 kernel。
 #[cfg(all(test, feature = "slow-tests"))]
@@ -80,6 +81,7 @@ pub(crate) use crate::xiangqi::PieceKind;
 pub(crate) use accumulator::*;
 pub(crate) use arch::*;
 pub(crate) use context::*;
+pub(crate) use history::set_sparse_history_for_uci;
 pub use history::{history_features, history_features_from_planes};
 pub(crate) use inference::*;
 pub(crate) use policy::*;

@@ -1,8 +1,17 @@
 //! 当前空间摘要与最近两步的二阶空间变化，统一使用当前行棋方视角。
 use super::arch::HISTORY_CONTEXT_SIZE;
 use crate::xiangqi::{Color, Piece, PieceKind, Position, RuleHistoryEntry};
+use std::cell::Cell;
 
 const BASIS: usize = HISTORY_CONTEXT_SIZE / 2;
+
+thread_local! {
+    static UCI_SPARSE_HISTORY: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn set_sparse_history_for_uci(enabled: bool) {
+    UCI_SPARSE_HISTORY.set(enabled);
+}
 
 // Px0 input1：racpnbk，当前方在前；只翻rank，不翻file。
 fn orient_square(square: usize, side: Color) -> usize {
@@ -71,17 +80,46 @@ fn descriptor(planes: &[u128; 14]) -> ([f32; BASIS], [f32; BASIS]) {
     (first, second)
 }
 
+fn sparse_descriptor(planes: &[u128; 14]) -> ([f32; BASIS], [f32; BASIS]) {
+    let mut first = [0.0; BASIS];
+    let mut second = [0.0; BASIS];
+    for (plane, &mask) in planes.iter().enumerate() {
+        let mut remaining = mask & ((1u128 << 90) - 1);
+        // 按格子升序累加，与逐格扫描保持相同的浮点运算顺序。
+        while remaining != 0 {
+            let square = remaining.trailing_zeros() as usize;
+            remaining &= remaining - 1;
+            let (a, b) = contribution(plane * 90 + square);
+            for (i, value) in a {
+                first[i] += value;
+            }
+            for (i, value) in b {
+                second[i] += value;
+            }
+        }
+    }
+    (first, second)
+}
+
 /// `planes` 使用 Px0 input1 的当前方坐标及 racpnbk 棋种顺序；
 /// `available` 为真实可用的过去步数（0、1或2），缺失项不参与差分。
 pub fn history_features_from_planes(
     planes: &[[u128; 14]; 3],
     available: usize,
 ) -> [f32; HISTORY_CONTEXT_SIZE] {
-    let (first, current) = descriptor(&planes[0]);
+    project_history(planes, available, descriptor)
+}
+
+fn project_history(
+    planes: &[[u128; 14]; 3],
+    available: usize,
+    describe: impl Fn(&[u128; 14]) -> ([f32; BASIS], [f32; BASIS]),
+) -> [f32; HISTORY_CONTEXT_SIZE] {
+    let (first, current) = describe(&planes[0]);
     let mut features = [0.0; HISTORY_CONTEXT_SIZE];
     features[..BASIS].copy_from_slice(&first);
     for h in 1..=available.min(2) {
-        let (_, past) = descriptor(&planes[h]);
+        let (_, past) = describe(&planes[h]);
         for i in 0..BASIS {
             features[BASIS + i] += (current[i] - past[i]) / h as f32;
         }
@@ -96,10 +134,19 @@ pub fn history_features(
 ) -> [f32; HISTORY_CONTEXT_SIZE] {
     let side = position.side_to_move();
     let mut planes = [[0u128; 14]; 3];
-    for square in 0..90 {
-        if let Some(piece) = position.piece_at(square) {
+    let sparse = UCI_SPARSE_HISTORY.get();
+    if sparse {
+        for square in position.occupied_squares() {
+            let piece = position.piece_at(square).unwrap();
             let index = piece_square(piece, square, side);
             planes[0][index / 90] |= 1u128 << (index % 90);
+        }
+    } else {
+        for square in 0..90 {
+            if let Some(piece) = position.piece_at(square) {
+                let index = piece_square(piece, square, side);
+                planes[0][index / 90] |= 1u128 << (index % 90);
+            }
         }
     }
     let mut available = 0;
@@ -121,7 +168,11 @@ pub fn history_features(
         }
         available += 1;
     }
-    history_features_from_planes(&planes, available)
+    if sparse {
+        project_history(&planes, available, sparse_descriptor)
+    } else {
+        history_features_from_planes(&planes, available)
+    }
 }
 
 #[cfg(test)]
@@ -168,6 +219,10 @@ mod tests {
             let expected = history_features_from_planes(&raw, available);
             let actual = history_features(&position, &history);
             assert_eq!(actual, expected);
+            set_sparse_history_for_uci(true);
+            let sparse = history_features(&position, &history);
+            set_sparse_history_for_uci(false);
+            assert_eq!(actual.map(f32::to_bits), sparse.map(f32::to_bits));
             let missing = history_features(&position, &position.initial_rule_history());
             assert_eq!(missing[..48], actual[..48]);
             assert!(missing[48..].iter().all(|&v| v == 0.0));

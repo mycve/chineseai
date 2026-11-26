@@ -617,9 +617,7 @@ impl<'a> AzTree<'a> {
                 .then_with(|| right.visits.cmp(&left.visits))
                 .then_with(|| right.q.total_cmp(&left.q))
         });
-        let selected_child = self
-            .best_root_child(self.root)
-            .map(|index| self.prefer_endgame_progress(index));
+        let selected_child = self.selected_root_child();
         let best_move = selected_child
             .map(|child_index| root_children[child_index].mv)
             .or_else(|| candidates.first().map(|candidate| candidate.mv));
@@ -1533,6 +1531,11 @@ impl<'a> AzTree<'a> {
                     .then_with(|| left.prior.total_cmp(&right.prior))
             })
             .map(|(index, _)| index)
+    }
+
+    fn selected_root_child(&self) -> Option<usize> {
+        self.best_root_child(self.root)
+            .map(|index| self.prefer_endgame_progress(index))
     }
 
     /// 大优时优先选已充分搜索且价值相近的非重复着法，避免把可赢局面走回旧局面。

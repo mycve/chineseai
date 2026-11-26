@@ -2,7 +2,7 @@ use crate::az::{
     AzCandidate, AzMovesLeftParams, AzNnue, AzSearchControl, AzSearchLimits, AzUciSearchResult,
     SplitMix64, cp_from_q, search_uci,
 };
-use crate::xiangqi::{Color, Move, Position, RuleHistoryEntry};
+use crate::xiangqi::{BOARD_SIZE, Color, Move, Position, RuleHistoryEntry};
 use std::io::{self, BufRead, Write};
 use std::sync::{
     Arc,
@@ -36,6 +36,9 @@ const DEFAULT_MATE_SEARCH_PLIES: usize = 15;
 ///
 /// 20 万覆盖实测的 mate-in-8（58,178 节点），同时是"最坏情况花多少时间"的硬兜底。
 const DEFAULT_MATE_SEARCH_NODES: usize = 200_000;
+const DEFAULT_DEFENSIVE_MATE_SEARCH: bool = true;
+const DEFAULT_ENDGAME_DTM_FILE: &str = "data/chessdb-dtm/uci-dtm.sqlite";
+const ENDGAME_EVAL_MAX_PIECES: usize = 13;
 
 #[derive(Clone)]
 struct UciState {
@@ -43,6 +46,8 @@ struct UciState {
     rule_history: Vec<RuleHistoryEntry>,
     eval_file: String,
     model: Option<Arc<AzNnue>>,
+    endgame_eval_file: String,
+    endgame_model: Option<Arc<AzNnue>>,
     simulations: usize,
     threads: usize,
     cpuct: f32,
@@ -73,6 +78,8 @@ struct UciState {
     /// 这是"用延迟换可证深度"的唯一旋钮：默认 20 万只够证出 mate-in-8（实测 58,178 节点），
     /// 更长的连杀需要更大的预算，代价线性体现在每手耗时上。
     mate_search_nodes: usize,
+    defensive_mate_search: bool,
+    endgame_dtm_file: String,
     moves_left_params: AzMovesLeftParams,
 }
 
@@ -83,6 +90,8 @@ impl Default for UciState {
             rule_history: Position::startpos().initial_rule_history(),
             eval_file: "model.safetensors".into(),
             model: None,
+            endgame_eval_file: String::new(),
+            endgame_model: None,
             simulations: DEFAULT_SIMULATIONS,
             threads: 1,
             cpuct: DEFAULT_CPUCT,
@@ -108,6 +117,8 @@ impl Default for UciState {
             multipv: 1,
             mate_search_plies: DEFAULT_MATE_SEARCH_PLIES,
             mate_search_nodes: DEFAULT_MATE_SEARCH_NODES,
+            defensive_mate_search: DEFAULT_DEFENSIVE_MATE_SEARCH,
+            endgame_dtm_file: DEFAULT_ENDGAME_DTM_FILE.into(),
             moves_left_params: AzMovesLeftParams::default(),
         }
     }
@@ -192,6 +203,7 @@ fn print_uci_id() {
     println!("id name ChineseAI AZ-NNUE");
     println!("id author ChineseAI");
     println!("option name EvalFile type string default model.safetensors");
+    println!("option name EndgameEvalFile type string default <empty>");
     println!("option name Simulations type spin default {DEFAULT_SIMULATIONS} min 1 max 100000000");
     println!("option name Threads type spin default 1 min 1 max 1");
     println!("option name MultiPV type spin default 1 min 1 max 64");
@@ -219,6 +231,8 @@ fn print_uci_id() {
     println!(
         "option name MateSearchNodes type spin default {DEFAULT_MATE_SEARCH_NODES} min 1 max 100000000"
     );
+    println!("option name DefensiveMateSearch type check default {DEFAULT_DEFENSIVE_MATE_SEARCH}");
+    println!("option name EndgameDtmFile type string default {DEFAULT_ENDGAME_DTM_FILE}");
     let moves_left = AzMovesLeftParams::default();
     println!(
         "option name MovesLeftEnabled type check default {}",
@@ -256,7 +270,7 @@ fn ensure_model(state: &mut UciState) {
     if state.model.is_some() {
         return;
     }
-    let mut model = AzNnue::load(&state.eval_file).unwrap_or_else(|err| {
+    let model = AzNnue::load(&state.eval_file).unwrap_or_else(|err| {
         println!(
             "info string failed to load {}, search disabled: {}",
             state.eval_file, err
@@ -264,12 +278,30 @@ fn ensure_model(state: &mut UciState) {
         flush();
         std::process::exit(1)
     });
-    // 连杀预算挂模型上。在这里设一次，而不是每次 `go` 都克隆一份打了补丁的模型：
-    // 45MB 级的模型克隆在快棋里是要命的。
+    state.endgame_model = if state.endgame_eval_file.is_empty() {
+        None
+    } else {
+        match AzNnue::load(&state.endgame_eval_file) {
+            Ok(endgame) if endgame.arch == model.arch => Some(configure_model(endgame, state)),
+            Ok(_) => {
+                println!("info string EndgameEvalFile architecture differs from EvalFile");
+                None
+            }
+            Err(err) => {
+                println!("info string failed to load EndgameEvalFile: {err}");
+                None
+            }
+        }
+    };
+    state.model = Some(configure_model(model, state));
+}
+
+fn configure_model(mut model: AzNnue, state: &UciState) -> Arc<AzNnue> {
+    // 模型和搜索选项一起缓存，避免每手复制整份权重。
     model.moves_left_params = state.moves_left_params;
     model.mate_search_plies = state.mate_search_plies;
     model.mate_search_nodes = state.mate_search_nodes;
-    state.model = Some(Arc::new(model));
+    Arc::new(model)
 }
 
 fn handle_setoption(line: &str, state: &mut UciState) {
@@ -325,6 +357,14 @@ fn handle_setoption(line: &str, state: &mut UciState) {
             state.eval_file = value;
             state.model = None;
         }
+        "endgameevalfile" => {
+            state.endgame_eval_file = if value == "<empty>" {
+                String::new()
+            } else {
+                value
+            };
+            state.model = None;
+        }
         // 连杀预算是模型上的搜索参数，所以这里跟 `evalfile` 一样重置模型（懒加载）：
         // 下次 `go` 时按新值设好，搜索过程中就不需要为每一手克隆整份模型。
         "matesearchplies" => {
@@ -343,6 +383,8 @@ fn handle_setoption(line: &str, state: &mut UciState) {
                 .max(1);
             state.model = None;
         }
+        "defensivematesearch" => state.defensive_mate_search = value.eq_ignore_ascii_case("true"),
+        "endgamedtmfile" => state.endgame_dtm_file = value,
         "simulations" => {
             state.simulations = value.parse::<usize>().unwrap_or(state.simulations).max(1);
         }
@@ -634,7 +676,17 @@ fn resolved_mate_plies(option: usize, params: &GoParams) -> usize {
 }
 
 fn run_go_search(state: UciState, params: GoParams, stop: Arc<AtomicBool>) {
-    let loaded = state.model.as_ref().expect("model was loaded");
+    let loaded = state
+        .endgame_model
+        .as_ref()
+        .filter(|_| {
+            (0..BOARD_SIZE)
+                .filter(|&square| state.position.piece_at(square).is_some())
+                .count()
+                <= ENDGAME_EVAL_MAX_PIECES
+        })
+        .or(state.model.as_ref())
+        .expect("model was loaded");
     // 连杀深度：`go mate N` 临时覆盖 UCI 选项 `MateSearchPlies`。
     // 选项的值在 `ensure_model` 里已经写进模型，所以普通 `go` 走"相等"分支、**不克隆**；
     // 只有 `go mate N` 与模型当前值不同时才克隆一份给本次搜索用。
@@ -680,6 +732,32 @@ fn run_go_search(state: UciState, params: GoParams, stop: Arc<AtomicBool>) {
     let started = Instant::now();
     let deadline = budget_ms.map(|budget| started + Duration::from_millis(budget));
     let control = AzSearchControl::new(Arc::clone(&stop), deadline);
+    if !state.endgame_dtm_file.is_empty()
+        && state.multipv == 1
+        && !state.analyse_mode
+        && !state.human_move_timing
+        && !params.infinite
+        && params.mate.is_none()
+        && !stop.load(Ordering::Relaxed)
+        && let Some((mv, distance)) = crate::az::local_dtm_win(
+            std::path::Path::new(&state.endgame_dtm_file),
+            &state.position,
+            &state.rule_history,
+            &legal,
+        )
+        && !stop.load(Ordering::Relaxed)
+        && deadline.is_none_or(|end| Instant::now() < end)
+    {
+        println!("info string endgame-dtm plies={distance}");
+        println!(
+            "info depth 1 nodes 0 time {} score mate {} pv {mv}",
+            started.elapsed().as_millis(),
+            distance.div_ceil(2)
+        );
+        println!("bestmove {mv}");
+        flush();
+        return;
+    }
     println!(
         "info string searchparams cpuct={:.4}/{:.4} base={:.1}/{:.1} factor={:.4}/{:.4} fpu={:.4}/{:.4} policytemp={:.4}",
         state.cpuct,
@@ -708,6 +786,10 @@ fn run_go_search(state: UciState, params: GoParams, stop: Arc<AtomicBool>) {
         last_reported_nodes = Some(progress.search.simulations);
         flush();
     };
+    // 只在多子残局的限时搜索线程内跳过历史位板的空格。
+    crate::az::set_sparse_history_for_uci(
+        budget_ms.is_some() && (8..=16).contains(&state.position.occupied_squares().count()),
+    );
     let report = search_uci(
         &state.position,
         state.rule_history.clone(),
@@ -734,6 +816,7 @@ fn run_go_search(state: UciState, params: GoParams, stop: Arc<AtomicBool>) {
             value_scale: 1.0,
         },
         &control,
+        state.defensive_mate_search && params.mate.is_none(),
         state.multipv,
         &mut report_progress,
     );
@@ -744,6 +827,12 @@ fn run_go_search(state: UciState, params: GoParams, stop: Arc<AtomicBool>) {
         }
     }
     print_mate_diagnostic(&report);
+    for (mv, proof) in &report.defensive_mates {
+        println!(
+            "info string defense refuted={mv} reply={} plies={} nodes={}",
+            proof.mv, proof.plies, proof.nodes
+        );
+    }
     // 搜索可能在第一轮模拟之前就已经被"证明"了（连杀证明、规则终局、唯一合法着法……），
     // 那样 `search_uci` 的循环一进去就 break，而进度回调是每 64 次模拟才触发一次 ——
     // 结果一条 `info` 都不打印，紧接着的无限分析等待会让引擎在 GUI 里彻底静默。

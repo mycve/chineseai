@@ -1,12 +1,12 @@
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::{Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
-use crate::xiangqi::{Color, Move, Position};
+use crate::xiangqi::{Color, Move, Position, RuleHistoryEntry};
 
 pub(super) struct SelfplayTablebase(Connection);
 
@@ -167,6 +167,103 @@ pub(super) fn endgame_fen(position: &Position) -> Option<String> {
     (board.bytes().filter(u8::is_ascii_alphabetic).count() <= 7).then(|| format!("{board} {side}"))
 }
 
+/// UCI 只读事先生成的本地 DTM 分数。按行棋方计分，对称局面共用同一个键。
+pub(crate) fn local_dtm_win(
+    path: &Path,
+    position: &Position,
+    history: &[RuleHistoryEntry],
+    legal: &[Move],
+) -> Option<(Move, u16)> {
+    let fen = endgame_fen(position)?;
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    let mut query = db
+        .prepare("SELECT score FROM uci_dtm WHERE fen = ?1")
+        .ok()?;
+    choose_dtm_win(position, history, legal, &fen, |key| {
+        query.query_row([key], |row| row.get(0)).ok()
+    })
+}
+
+fn choose_dtm_win(
+    position: &Position,
+    history: &[RuleHistoryEntry],
+    legal: &[Move],
+    fen: &str,
+    mut score: impl FnMut(&str) -> Option<i32>,
+) -> Option<(Move, u16)> {
+    if position.rule_outcome_with_history(history).is_some() {
+        return None;
+    }
+    let distance = 30_000i32.checked_sub(score(&canonical_dtm_key(fen)?)?)?;
+    if !(1..=2047).contains(&distance)
+        || position.rule60_max_ply().is_some_and(|limit| {
+            i32::from(position.rule60_count_with_history(history)) + distance >= i32::from(limit)
+        })
+    {
+        return None;
+    }
+    let mut line = history.to_vec();
+    let winner = position.side_to_move();
+    for &mv in legal {
+        if position.move_repeats_history(history, mv) {
+            continue;
+        }
+        let mut next = position.clone();
+        let entry = next.rule_history_entry_after_move(mv);
+        next.make_move(mv);
+        line.push(entry);
+        let outcome = next.rule_outcome_with_history(&line);
+        line.pop();
+        if let Some(outcome) = outcome {
+            if outcome == crate::xiangqi::RuleOutcome::Win(winner) {
+                return Some((mv, 1));
+            }
+            continue;
+        }
+        if let Some(key) = endgame_fen(&next).and_then(|fen| canonical_dtm_key(&fen))
+            && score(&key) == Some(distance - 30_001)
+        {
+            return Some((mv, distance as u16));
+        }
+    }
+    None
+}
+
+fn canonical_dtm_key(fen: &str) -> Option<String> {
+    let (board, side) = fen.split_once(' ')?;
+    let other = match side {
+        "w" => "b",
+        "b" => "w",
+        _ => return None,
+    };
+    let mirror = |layout: &str| {
+        layout
+            .split('/')
+            .map(|rank| rank.chars().rev().collect::<String>())
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    let swapped: String = board
+        .chars()
+        .rev()
+        .map(|ch| {
+            if ch.is_ascii_uppercase() {
+                ch.to_ascii_lowercase()
+            } else {
+                ch.to_ascii_uppercase()
+            }
+        })
+        .collect();
+    [
+        format!("{board} {side}"),
+        format!("{} {side}", mirror(board)),
+        format!("{swapped} {other}"),
+        format!("{} {other}", mirror(&swapped)),
+    ]
+    .into_iter()
+    .min()
+}
+
 impl SelfplayTablebase {
     pub(super) fn open() -> Option<Self> {
         let path = std::env::var_os("CHINESEAI_SELFPLAY_CHESSDB")?;
@@ -275,6 +372,46 @@ mod tests {
         assert_eq!(dtm_outcome(0, &position), Some(0.0));
         assert_eq!(dtm_outcome(-29980, &position), None);
         assert_eq!(dtm_outcome(42, &position), None);
+    }
+
+    #[test]
+    fn uci_dtm_requires_a_legal_win_with_the_same_distance() {
+        let fen = "4ka3/9/9/9/9/9/9/3K5/9/N8 w";
+        let position = Position::from_fen(fen).unwrap();
+        let good = position.parse_uci_move("a0b2").unwrap();
+        let other = position.parse_uci_move("d2d1").unwrap();
+        let history = position.initial_rule_history();
+        assert!(position.legal_moves_with_rules(&history).contains(&good));
+        assert!(position.legal_moves_with_rules(&history).contains(&other));
+        let mut child = position.clone();
+        child.make_move(good);
+        let child_key = canonical_dtm_key(&endgame_fen(&child).unwrap()).unwrap();
+        let root_key = canonical_dtm_key(fen).unwrap();
+        let select = |key: &str| {
+            if key == root_key {
+                Some(29_962)
+            } else if key == child_key {
+                Some(-29_963)
+            } else {
+                None
+            }
+        };
+        assert_eq!(
+            choose_dtm_win(&position, &history, &[other, good], fen, select),
+            Some((good, 38))
+        );
+        assert_eq!(
+            choose_dtm_win(&position, &history, &[other], fen, select),
+            None
+        );
+        let mut limited = position.clone();
+        limited.set_rule60_max_ply(Some(38));
+        assert_eq!(
+            choose_dtm_win(&limited, &history, &[good], fen, select),
+            None
+        );
+        let child_mirrored = endgame_fen(&child.mirror_files()).unwrap();
+        assert_eq!(canonical_dtm_key(&child_mirrored).unwrap(), child_key);
     }
 
     #[test]
