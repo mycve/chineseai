@@ -21,8 +21,7 @@ def run(*args, cwd=None):
     subprocess.run(args, cwd=cwd, check=True)
 
 
-def build(source, *, batch=False):
-    probe_dir = source / "extensions" / "ccegtbprobe"
+def standalone_reader(probe_dir):
     upstream = (probe_dir / "ccegtbprobe.cpp").read_text(encoding="utf-8")
     # Keep the upstream index and file reader, replacing only the PHP entry point.
     reader = upstream[upstream.index("#include <unistd.h>"):]
@@ -38,7 +37,12 @@ def build(source, *, batch=False):
         "if (!slot || slot->error || !slot->done || "
         "(blk_offset << 1) + sizeof(U16) > slot->decoded_size) return false;",
     )
-    reader += r"""
+    return reader
+
+
+def build(source, *, batch=False):
+    probe_dir = source / "extensions" / "ccegtbprobe"
+    reader = standalone_reader(probe_dir) + r"""
 
 #include <iostream>
 #include <string>

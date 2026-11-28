@@ -1,3 +1,4 @@
+mod many_table;
 use crate::az::{
     AzCandidate, AzMovesLeftParams, AzNnue, AzSearchControl, AzSearchLimits, AzUciSearchResult,
     SplitMix64, cp_from_q, search_uci,
@@ -267,6 +268,7 @@ fn print_uci_id() {
 }
 
 fn ensure_model(state: &mut UciState) {
+    many_table::init();
     if state.model.is_some() {
         return;
     }
@@ -753,6 +755,27 @@ fn run_go_search(state: UciState, params: GoParams, stop: Arc<AtomicBool>) {
             "info depth 1 nodes 0 time {} score mate {} pv {mv}",
             started.elapsed().as_millis(),
             distance.div_ceil(2)
+        );
+        println!("bestmove {mv}");
+        flush();
+        return;
+    }
+    if budget_ms.is_some_and(|ms| ms >= 40)
+        && params.mate.is_none()
+        && !params.infinite
+        && state.multipv == 1
+        && !state.analyse_mode
+        && !state.human_move_timing
+        && !stop.load(Ordering::Relaxed)
+        && let Some(end) = deadline
+        && let Some(mv) = many_table::choose(&state.position, &state.rule_history, &legal, end)
+        && Instant::now() < end
+        && !stop.load(Ordering::Relaxed)
+    {
+        println!("info string endgame-table");
+        println!(
+            "info depth 1 nodes 0 time {} pv {mv}",
+            started.elapsed().as_millis()
         );
         println!("bestmove {mv}");
         flush();

@@ -18,6 +18,8 @@ tools
 tools/*
 !tools/policy_arch_search.py
 !tools/setup_chessdb_dtm.py
+!tools/setup_many_dtm.py
+!tools/many_probe.cpp
 eval/*.csv
 eval/*.fens
 eval/*.bin
