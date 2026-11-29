@@ -1,4 +1,5 @@
 mod many_table;
+mod fairy_endgame;
 use crate::az::{
     AzCandidate, AzMovesLeftParams, AzNnue, AzSearchControl, AzSearchLimits, AzUciSearchResult,
     SplitMix64, cp_from_q, search_uci,
@@ -43,6 +44,10 @@ const ENDGAME_EVAL_MAX_PIECES: usize = 13;
 
 #[derive(Clone)]
 struct UciState {
+    fairy: fairy_endgame::Companion,
+    fairy_enabled: bool,
+    game_id: u64,
+    origin_fen: String,
     position: Position,
     rule_history: Vec<RuleHistoryEntry>,
     eval_file: String,
@@ -87,6 +92,10 @@ struct UciState {
 impl Default for UciState {
     fn default() -> Self {
         Self {
+            fairy: fairy_endgame::Companion::default(),
+            fairy_enabled: true,
+            game_id: 0,
+            origin_fen: Position::startpos().to_fen(),
             position: Position::startpos(),
             rule_history: Position::startpos().initial_rule_history(),
             eval_file: "model.safetensors".into(),
@@ -166,6 +175,8 @@ pub fn run_uci() {
             Some("ucinewgame") => {
                 stop_active_search(&mut active_search);
                 state.position = Position::startpos();
+                state.game_id = state.game_id.wrapping_add(1);
+                state.origin_fen = state.position.to_fen();
                 apply_rule_options(&mut state);
                 state.rule_history = state.position.initial_rule_history();
                 state.game_ply = Some(0);
@@ -205,6 +216,7 @@ fn print_uci_id() {
     println!("id author ChineseAI");
     println!("option name EvalFile type string default model.safetensors");
     println!("option name EndgameEvalFile type string default <empty>");
+    println!("option name FairyEndgame type check default true");
     println!("option name Simulations type spin default {DEFAULT_SIMULATIONS} min 1 max 100000000");
     println!("option name Threads type spin default 1 min 1 max 1");
     println!("option name MultiPV type spin default 1 min 1 max 64");
@@ -269,6 +281,9 @@ fn print_uci_id() {
 
 fn ensure_model(state: &mut UciState) {
     many_table::init();
+    if state.fairy_enabled {
+        state.fairy.init();
+    }
     if state.model.is_some() {
         return;
     }
@@ -446,6 +461,7 @@ fn handle_setoption(line: &str, state: &mut UciState) {
                 state.opening_temperature = temperature.clamp(0.0, 2.0);
             }
         }
+        "fairyendgame" => state.fairy_enabled = value.eq_ignore_ascii_case("true"),
         "uci_analysemode" => state.analyse_mode = value.eq_ignore_ascii_case("true"),
         "humanmovetiming" => state.human_move_timing = value.eq_ignore_ascii_case("true"),
         "humantimescale" => {
@@ -503,6 +519,7 @@ fn handle_position(line: &str, state: &mut UciState) {
     };
     position.set_rule60_max_ply(state.sixty_move_rule.then_some(state.rule60_max_ply));
     position.set_repetition_draw_enabled(state.repetition_draw);
+    let origin_fen = position.to_fen();
     let mut history = position.initial_rule_history();
     if let Some(index) = moves_index {
         if let Err(error) = apply_uci_moves(&mut position, &mut history, &tokens[index + 1..]) {
@@ -511,6 +528,7 @@ fn handle_position(line: &str, state: &mut UciState) {
         }
     }
     state.game_ply = base_ply.map(|ply| ply.saturating_add(history.len() - 1));
+    state.origin_fen = origin_fen;
     state.position = position;
     state.rule_history = history;
 }
@@ -777,6 +795,39 @@ fn run_go_search(state: UciState, params: GoParams, stop: Arc<AtomicBool>) {
             "info depth 1 nodes 0 time {} pv {mv}",
             started.elapsed().as_millis()
         );
+        println!("bestmove {mv}");
+        flush();
+        return;
+    }
+    if state.fairy_enabled
+        && budget_ms.is_some_and(|ms| (90..=150).contains(&ms))
+        && params.depth.is_none()
+        && params.nodes.is_none()
+        && params.mate.is_none()
+        && !params.infinite
+        && state.multipv == 1
+        && !state.analyse_mode
+        && !state.human_move_timing
+        && state.sixty_move_rule
+        && state.rule60_max_ply == 120
+        && state.repetition_draw
+        && state.draw_score == 0.0
+        && (8..=16).contains(&state.position.occupied_squares().count())
+        && !stop.load(Ordering::Relaxed)
+        && let Some(end) = deadline
+        && let Some(mv) = state.fairy.choose(
+            &state.origin_fen,
+            &state.rule_history,
+            &legal,
+            state.game_id,
+            end,
+            &stop,
+        )
+        && Instant::now() < end
+        && !stop.load(Ordering::Relaxed)
+    {
+        println!("info string endgame-fairy 14.0.1-xq");
+        println!("info time {} pv {mv}", started.elapsed().as_millis());
         println!("bestmove {mv}");
         flush();
         return;
