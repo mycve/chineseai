@@ -17,6 +17,7 @@ tools
 !tools/
 tools/*
 !tools/policy_arch_search.py
+!tools/sample_selfplay_openings.py
 !tools/setup_chessdb_dtm.py
 !tools/setup_many_dtm.py
 !tools/setup_fairy_endgame.py
