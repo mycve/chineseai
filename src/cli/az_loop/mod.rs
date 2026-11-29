@@ -13,6 +13,7 @@ use chineseai::az::{
     Px0ReplaySampler, SplitMix64, generate_selfplay_data, policy_target_entropy,
     train_samples_weighted_owned_with_optimizer,
 };
+use chineseai::pikafish::opening_book::Px0OpeningBook;
 use chineseai::xiangqi::Position;
 use rusqlite::Connection;
 use std::{
@@ -28,36 +29,19 @@ use std::{
 };
 use tensorboard_rs::summary_writer::SummaryWriter;
 
-/// 自博弈使用正常开局库起点。
-pub(crate) struct SelfplaySupply {
-    openings: chineseai::pikafish::opening_book::Px0OpeningBook,
-}
-
-impl SelfplaySupply {
-    pub(crate) fn next_batch(
-        &mut self,
-        count: usize,
-        generation: u32,
-    ) -> std::io::Result<Vec<chineseai::az::AzStartSnapshot>> {
-        self.openings.next_batch(count, generation)
-    }
-}
-
-pub(crate) fn build_selfplay_supply(
+fn build_selfplay_supply(
     config: &crate::cli::az_loop_config::AzLoopFileConfig,
-) -> SelfplaySupply {
-    SelfplaySupply {
-        openings: chineseai::pikafish::opening_book::Px0OpeningBook::load(
-            &config.selfplay_opening_book,
-            config.seed,
-        )
+    next_opening_game: u64,
+) -> Px0OpeningBook {
+    let mut openings = Px0OpeningBook::load(&config.selfplay_opening_book, config.seed)
         .unwrap_or_else(|err| {
             panic!(
                 "failed to load Px0 opening book `{}`: {err}",
                 config.selfplay_opening_book
             )
-        }),
-    }
+        });
+    openings.seek_game(next_opening_game);
+    openings
 }
 
 pub(crate) fn run(cmd: AzLoopArgs) -> bool {
@@ -70,6 +54,9 @@ pub(crate) fn run(cmd: AzLoopArgs) -> bool {
     let mut start_update = progress_boot.next_update.max(1);
     let mut arena_nemesis_update = progress_boot.nemesis_update;
     let mut generated_games_total = progress_boot.generated_games;
+    let first_opening_game = progress_boot
+        .next_opening_game
+        .unwrap_or(generated_games_total);
     let mut generated_samples_total = progress_boot.generated_samples;
     let best_path = best_model_path(&config.model_path);
 
@@ -161,6 +148,7 @@ pub(crate) fn run(cmd: AzLoopArgs) -> bool {
             arena_nemesis_update,
             generated_games_total,
             generated_samples_total,
+            first_opening_game,
         );
     }
     if let Some(target_update) = target_update
@@ -268,7 +256,14 @@ pub(crate) fn run(cmd: AzLoopArgs) -> bool {
         learner_update: start_update.saturating_sub(1).min(u32::MAX as usize) as u32,
         model: Arc::new(initial_selfplay_model),
     }));
-    let supply = Arc::new(std::sync::Mutex::new(build_selfplay_supply(&config)));
+    let supply = Arc::new(std::sync::Mutex::new(build_selfplay_supply(
+        &config,
+        first_opening_game,
+    )));
+    if first_opening_game > 0 {
+        println!("openings : resume at game index {first_opening_game}");
+    }
+    let next_opening_game = || supply.lock().expect("selfplay supply poisoned").next_game();
     let mut selfplay_handles = Vec::with_capacity(selfplay_worker_count);
     for worker_id in 0..selfplay_worker_count {
         let selfplay_stop = stop_requested.clone();
@@ -296,6 +291,7 @@ pub(crate) fn run(cmd: AzLoopArgs) -> bool {
                     }
                 }
                 let batch_seed = selfplay_config.seed
+                    ^ first_opening_game.wrapping_mul(0xD6E8_FD50_19B7_8421)
                     ^ ((worker_id as u64).wrapping_add(1) << 32)
                     ^ (batch_index as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
                 let mut loop_config = build_az_loop_config(
@@ -1261,6 +1257,7 @@ pub(crate) fn run(cmd: AzLoopArgs) -> bool {
                 arena_nemesis_update,
                 generated_games_total,
                 generated_samples_total,
+                next_opening_game(),
             );
             console.event(format!(
                 "saved: cycle {} complete; optimizer+replay saved; continuing cycle {} next_update={}",
@@ -1310,6 +1307,7 @@ pub(crate) fn run(cmd: AzLoopArgs) -> bool {
                 arena_nemesis_update,
                 generated_games_total,
                 generated_samples_total,
+                next_opening_game(),
             );
             println!(
                 "saved: {} model=`{}` optimizer+replay saved next_update={}",

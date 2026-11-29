@@ -1,6 +1,7 @@
 //! UCI match runner: ChineseAI (AZ-NNUE search) vs Pikafish.
 
 pub mod opening_book;
+pub mod paired;
 
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -146,7 +147,11 @@ struct ExternalUci {
 
 impl ExternalUci {
     fn spawn(exe: &Path) -> std::io::Result<Self> {
-        let mut child = Command::new(exe)
+        Self::spawn_command(Command::new(exe))
+    }
+
+    fn spawn_command(mut command: Command) -> std::io::Result<Self> {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
@@ -226,7 +231,11 @@ impl ExternalUci {
             pos_cmd.push_str(&moves_uci.join(" "));
         }
         self.write_line(&pos_cmd)?;
-        self.write_line(&format!("go depth {depth}"))?;
+        self.bestmove(&format!("go depth {depth}"))
+    }
+
+    fn bestmove(&mut self, go: &str) -> std::io::Result<String> {
+        self.write_line(go)?;
         loop {
             let line = self.read_line()?;
             if let Some(rest) = line.strip_prefix("bestmove ") {

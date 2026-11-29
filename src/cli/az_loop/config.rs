@@ -32,6 +32,7 @@ pub(crate) struct AzLoopProgressState {
     pub(crate) nemesis_update: Option<u64>,
     pub(crate) generated_games: u64,
     pub(crate) generated_samples: u64,
+    pub(crate) next_opening_game: Option<u64>,
 }
 
 impl Default for AzLoopProgressState {
@@ -42,6 +43,7 @@ impl Default for AzLoopProgressState {
             nemesis_update: None,
             generated_games: 0,
             generated_samples: 0,
+            next_opening_game: None,
         }
     }
 }
@@ -88,6 +90,7 @@ pub(crate) fn save_az_loop_progress_pair(
     nemesis_update: Option<u64>,
     generated_games: u64,
     generated_samples: u64,
+    next_opening_game: u64,
 ) {
     save_az_loop_progress(
         config_path,
@@ -96,6 +99,7 @@ pub(crate) fn save_az_loop_progress_pair(
             nemesis_update,
             generated_games,
             generated_samples,
+            next_opening_game: Some(next_opening_game),
             ..Default::default()
         },
     );
@@ -158,13 +162,14 @@ mod progress_tests {
         let config_path = path.to_str().unwrap();
         let progress_path = az_loop_progress_path(config_path);
         assert_eq!(load_az_loop_progress(config_path).next_update, 1);
-        save_az_loop_progress_pair(config_path, 44109, Some(43000), 123, 456);
+        save_az_loop_progress_pair(config_path, 44109, Some(43000), 123, 456, 180);
         for _ in 0..2 {
             let loaded = load_az_loop_progress(config_path);
             assert_eq!(loaded.next_update, 44109);
             assert_eq!(loaded.nemesis_update, Some(43000));
             assert_eq!(loaded.generated_games, 123);
             assert_eq!(loaded.generated_samples, 456);
+            assert_eq!(loaded.next_opening_game, Some(180));
             assert!(progress_path.exists());
         }
         std::fs::remove_file(progress_path).unwrap();

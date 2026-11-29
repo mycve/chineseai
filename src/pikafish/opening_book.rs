@@ -13,7 +13,7 @@ use std::{
 pub struct Px0OpeningBook {
     fens: Vec<String>,
     order: Vec<usize>,
-    cursor: usize,
+    next_game: u64,
 }
 
 impl Px0OpeningBook {
@@ -50,12 +50,21 @@ impl Px0OpeningBook {
         Ok(Self {
             fens,
             order,
-            cursor: 0,
+            next_game: 0,
         })
     }
 
     pub fn len(&self) -> usize {
         self.fens.len()
+    }
+
+    /// 绝对编号记录已分配的开局，包含工作线程仍在对弈的局面。
+    pub fn next_game(&self) -> u64 {
+        self.next_game
+    }
+
+    pub fn seek_game(&mut self, game: u64) {
+        self.next_game = game;
     }
 
     pub fn next_batch(
@@ -65,10 +74,8 @@ impl Px0OpeningBook {
     ) -> io::Result<Vec<AzStartSnapshot>> {
         let mut snapshots = Vec::with_capacity(count);
         for _ in 0..count {
-            if self.cursor == self.order.len() {
-                self.cursor = 0;
-            }
-            let fen = &self.fens[self.order[self.cursor]];
+            let index = (self.next_game % self.order.len() as u64) as usize;
+            let fen = &self.fens[self.order[index]];
             let position = Position::from_fen(fen)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             let rule_history = position.initial_rule_history();
@@ -78,7 +85,7 @@ impl Px0OpeningBook {
                 phase_ply: 0,
                 generation,
             });
-            self.cursor += 1;
+            self.next_game += 1;
         }
         Ok(snapshots)
     }
@@ -114,5 +121,10 @@ mod tests {
         for (first, repeated) in batch.iter().zip(next) {
             assert_eq!(first.position.to_fen(), repeated.position.to_fen());
         }
+        book.seek_game(3);
+        let resumed = book.next_batch(2, 5).unwrap();
+        assert_eq!(book.next_game(), 5);
+        assert_eq!(resumed[0].position.to_fen(), batch[1].position.to_fen());
+        assert_eq!(resumed[1].position.to_fen(), batch[0].position.to_fen());
     }
 }

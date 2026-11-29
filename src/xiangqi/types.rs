@@ -113,7 +113,7 @@ impl Move {
     }
 
     pub fn from_uci(uci: &str) -> Option<Self> {
-        if uci.len() != 4 {
+        if uci.len() != 4 || !uci.is_ascii() {
             return None;
         }
         let from = parse_square(&uci[0..2])?;
